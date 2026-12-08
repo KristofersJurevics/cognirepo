@@ -15,6 +15,8 @@ formula degrades correctly to pure vector retrieval.
 """
 from __future__ import annotations
 
+import pytest
+
 
 class TestHybridRetriever:
     def test_returns_list(self):
@@ -755,3 +757,68 @@ class TestLoadWeightsValidation:
         assert "retrieval_weights" in msg
         assert "vector" in msg
         assert "too large" in msg
+
+class TestBehaviourRetrievalKeys:
+    """Feedback must use the same symbol identities as the ranking pass."""
+
+    @staticmethod
+    def retriever(monkeypatch, candidates):
+        import numpy as np
+        from intelligence.retrieval import hybrid
+        retriever = hybrid.HybridRetriever()
+        monkeypatch.setattr(hybrid, "encode_with_timeout", lambda query: np.zeros(384))
+        monkeypatch.setattr(retriever, "_vector_retrieve", lambda vector, count: [])
+        monkeypatch.setattr(retriever, "_ast_faiss_retrieve", lambda vector, count: [])
+        monkeypatch.setattr(retriever, "_ast_retrieve", lambda entities: [dict(c) for c in candidates])
+        monkeypatch.setattr(retriever, "_graph_score", lambda candidate, entities: 0.0)
+        return retriever
+
+    @pytest.mark.parametrize("hit_count", [10, 20])
+    def test_recorded_symbol_hits_affect_ranking(self, monkeypatch, hit_count):
+        from data.graph.graph_utils import make_node_id
+        hot_id = make_node_id("FUNCTION", "hot", "example.py")
+        cold_id = make_node_id("FUNCTION", "cold", "example.py")
+        hot = {"_id": hot_id, "_symbol": hot_id, "text": "hot function",
+               "source": "ast", "vector_score": 0.2, "importance": 0.5}
+        cold = dict(hot, _id=cold_id, _symbol=cold_id, text="cold function")
+        candidates = [hot]
+        retriever = self.retriever(monkeypatch, candidates)
+        for i in range(hit_count):
+            query = f"hot query {i}"
+            retriever.retrieve(query, top_k=1)
+            retriever.behaviour.record_feedback(str(abs(hash(query))), useful=True)
+        weights = retriever.behaviour.get_all_scores_with_recency()
+        assert weights[hot_id]["hit_count"] == hit_count
+        assert "ast" not in weights
+        candidates[:] = [cold, hot]  # ranking must overcome the initial order
+        results = retriever.retrieve("compare symbols", top_k=2)
+        assert results[0]["text"] == hot["text"]
+        assert results[0]["behaviour_score"] > results[1]["behaviour_score"]
+        assert all("_symbol" not in result for result in results)
+
+    def test_recorded_hits_keep_existing_recency_decay(self, monkeypatch):
+        from datetime import datetime, timedelta, timezone
+        from data.graph.graph_utils import make_node_id
+        node_id = make_node_id("FUNCTION", "hot", "example.py")
+        candidates = [{"_id": node_id, "_symbol": node_id, "text": "hot function",
+                       "source": "ast", "vector_score": 0.2, "importance": 0.5}]
+        retriever = self.retriever(monkeypatch, candidates)
+        retriever.retrieve("hot", top_k=1)
+        retriever.behaviour.record_feedback(str(abs(hash("hot"))), useful=True)
+        fresh = retriever.retrieve("fresh", top_k=1)[0]["behaviour_score"]
+        retriever.behaviour.data["symbol_weights"][node_id]["last_hit"] = (
+            datetime.now(timezone.utc) - timedelta(days=60)
+        ).isoformat()
+        stale = retriever.retrieve("stale", top_k=1)[0]["behaviour_score"]
+        # Two 30-day half-lives retain one quarter, not one half.
+        assert fresh > 0
+        assert abs(stale / fresh - 0.25) < 0.01
+
+    def test_memory_feedback_uses_text_fallback_not_source_label(self, monkeypatch):
+        text = "memory without a graph symbol " * 4
+        retriever = self.retriever(monkeypatch, [
+            {"_id": "memory-1", "text": text, "source": "memory", "vector_score": 0.2}
+        ])
+        retriever.retrieve("memory query", top_k=1)
+        history = retriever.behaviour.data["query_history"][str(abs(hash("memory query")))]
+        assert history["retrieved_symbols"] == [text[:80]]

@@ -326,6 +326,11 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
         scored.sort(key=lambda x: x["final_score"], reverse=True)
         top = scored[:top_k]
 
+        # Match _behaviour_score's keys before grouping removes internal symbols.
+        retrieved_symbols = [
+            c.get("_symbol") or c.get("text", "")[:80] for c in top
+        ]
+
         # 6b. independence grouping (COGNIREPO-501) — annotates component_id in place,
         # never reorders or rescores; strips its own internal "_symbol" field when done.
         top = self._annotate_independence_groups(top)
@@ -335,7 +340,7 @@ class HybridRetriever:  # pylint: disable=too-few-public-methods
             self.behaviour.record_query(
                 query_id=str(abs(hash(query))),
                 query_text=query,
-                retrieved_symbols=[c.get("source", "") for c in top],
+                retrieved_symbols=retrieved_symbols,
                 faiss_rows=None,
             )
             self.behaviour.save()
